@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>KeepAlive</key>
+	<true/>
+	<key>Label</key>
+	<string>local.hidpi-mirror</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/ABSOLUTE/HOME/Library/Application Support/hidpi-mirror/hidpi-mirror</string>
+		<string>1920</string>
+		<string>1200</string>
+		<string>3502</string>
+		<string>5632</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/ABSOLUTE/HOME/Library/Application Support/hidpi-mirror/hidpi-mirror.log</string>
+	<key>StandardOutPath</key>
+	<string>/ABSOLUTE/HOME/Library/Application Support/hidpi-mirror/hidpi-mirror.log</string>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+</dict>
+</plist>

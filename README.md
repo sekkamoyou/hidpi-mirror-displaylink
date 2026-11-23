@@ -1,88 +1,50 @@
-# hidpi-mirror
+# hidpi-mirror-displaylink
 
-Force crisp **HiDPI (Retina) rendering on non-4K external displays** on
-Apple Silicon Macs — a minimal (~200 line), zero-dependency alternative to
-BetterDisplay's HiDPI feature.
+A macOS utility that mirrors a virtual HiDPI display onto a DisplayLink-connected monitor. It recreates the mirror after reconnecting, while keeping the existing primary display and the position of the other displays.
 
-Plain macOS renders scaled resolutions on QHD/WQHD monitors in low-res mode:
-pick "looks like 2048×1152" on a 2560×1440 display and you get blurry text.
-`hidpi-mirror` fixes that:
+Based on [pasky/hidpi-mirror](https://github.com/pasky/hidpi-mirror) at `13acfaa0ec4b13bfce84554beebc8a09813cc2ae`. See [LICENSE](LICENSE) for the original MIT license.
 
-1. It creates a **virtual display** via the private `CGVirtualDisplay`
-   CoreGraphics API (the technique pioneered by the late open-source
-   [BetterDummy](https://github.com/waydabber/BetterDummy)), whose
-   *preferred* mode is your desired "looks like" size at 2× (e.g.
-   4096×2304 for a 2048×1152 UI).
-2. It **hardware-mirrors your physical monitor onto it**. The GPU
-   downsamples the Retina-rendered framebuffer to the panel's native
-   resolution — sharp text, comfortable UI scale.
+## Build and try
 
-Tested on macOS 26 (Apple Silicon).
-
-## Build
+Use a macOS toolchain with `clang` and a running DisplayLink Manager. Disable any other virtual mirroring for the target monitor before testing.
 
 ```sh
-clang -fobjc-arc -framework Foundation -framework CoreGraphics -framework IOKit \
-      -o hidpi-mirror hidpi-mirror.m
+clang -fobjc-arc -framework Foundation -framework CoreGraphics \
+  -framework IOKit -o hidpi-mirror hidpi-mirror.m
+./hidpi-mirror 1920 1200 3502 5632
 ```
 
-## Usage
+The arguments are logical width, logical height, CoreGraphics display vendor ID, and model ID. The example produces a 1920×1200 desktop rendered at 3840×2400. The tool owns the virtual display for as long as it runs. Press Ctrl-C to stop mirroring.
+
+The DisplayLink detection in this version is specific to CoreGraphics vendor `3502` and USB adapter `0x17e9:0x6000`. The verified monitor reports model `5632`. Check your hardware IDs before reuse on another setup. The utility uses the private `CGVirtualDisplay` API, so macOS updates can affect compatibility.
+
+## Start at login
+
+1. Install the binary and copy the example plist:
+
+   ```sh
+   install -d "$HOME/Library/Application Support/hidpi-mirror" "$HOME/Library/LaunchAgents"
+   install -m 755 hidpi-mirror "$HOME/Library/Application Support/hidpi-mirror/hidpi-mirror"
+   cp -n local.hidpi-mirror.plist.example "$HOME/Library/LaunchAgents/local.hidpi-mirror.plist"
+   ```
+
+2. Edit the installed plist. Replace every `/ABSOLUTE/HOME` with your absolute home directory and adjust the program arguments if needed. `launchd` does not expand `~` or `$HOME` in plist values. Check the file with `plutil -lint`.
+3. Load the agent from your logged-in macOS session:
+
+   ```sh
+   launchctl enable "gui/$(id -u)/local.hidpi-mirror"
+   launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/local.hidpi-mirror.plist"
+   ```
+
+To stop the service and prevent it from starting at the next login:
 
 ```sh
-./hidpi-mirror [lookslike_width lookslike_height [vendor_id]]
+launchctl disable "gui/$(id -u)/local.hidpi-mirror"
+launchctl bootout "gui/$(id -u)/local.hidpi-mirror"
 ```
 
-- Default size: `2048 1152` (~125% UI scale on a 2560×1440 panel).
-- `vendor_id` selects which physical display to mirror onto
-  (default `4268` = Dell; find yours via
-  `ioreg -lw0 | grep -i DisplayVendorID` or `displayplacer list`).
-- The tool must keep running; on exit (Ctrl-C/SIGTERM) the physical
-  display reverts to normal.
-- Survives KVM/cable disconnects: the virtual display is created on
-  demand and torn down while the physical display is offline (so no
-  invisible screen estate collects your windows), and the mirror is
-  re-established whenever the display reappears.
-- Opinionated: whenever the mirror is (re)established, the mirror set is
-  made the **main display** (arrangement is translated, relative display
-  positions are preserved). Manual rearranging afterwards is respected
-  until the next reconnect.
+The agent restarts the utility if it exits while enabled. USB events trigger reconnect handling, with a ten-second periodic check as a fallback. The example appends output to `hidpi-mirror.log` without rotation. Repeated mode-negotiation messages can grow this file over time.
 
-### Run at login
+## Verification
 
-Edit the paths in `cz.pasky.hidpi-mirror.plist`, then:
-
-```sh
-cp cz.pasky.hidpi-mirror.plist ~/Library/LaunchAgents/
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/cz.pasky.hidpi-mirror.plist
-```
-
-Undo: `launchctl bootout gui/$(id -u)/cz.pasky.hidpi-mirror`
-
-## Hard-won findings (macOS 26)
-
-If you're hacking on `CGVirtualDisplay` yourself, these cost us an evening:
-
-- **WindowServer ignores programmatic mode changes on virtual displays.**
-  `CGDisplaySetDisplayMode` fails with `kCGErrorIllegalArgument` (1001) and
-  `CGConfigureDisplayWithDisplayMode` silently no-ops (returns success!).
-  The virtual display always runs its *preferred* mode — the **first
-  entry** in `CGVirtualDisplaySettings.modes`. Want a specific mode?
-  List it first.
-- **HiDPI mode variants are only synthesized for a rich mode list** whose
-  top mode matches `maxPixelsWide/High`. Declare a single mode and macOS
-  appends it raw (1× only) to its own synthesized 1080p-ish list.
-- **Mode preferences stick per vendor+product id** (serial number is
-  ignored), so a user's stray resolution pick in System Settings survives
-  display re-creation. This tool varies the product id with the requested
-  size to always start from a clean slate.
-
-## Caveats
-
-- Private API: may break in any macOS update. No warranty, etc.
-- The virtual display's reported physical size is hardcoded to a 25"
-  panel (`sizeInMillimeters`) — cosmetic only, adjust if you care.
-- Brightness/color controls and screen capture see the virtual display.
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+On an Apple M5 Mac with macOS 27.0.1 and the listed adapter, USB disconnect and reconnect restored 1920×1200 HiDPI at 60 Hz automatically. The primary display and the other displays' positions and resolutions were preserved. Automatic recovery after the agent process exited was also verified. A full macOS restart and other adapter models were not tested.
