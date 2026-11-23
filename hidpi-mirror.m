@@ -5,7 +5,7 @@
 //
 // Build: clang -fobjc-arc -framework Foundation -framework CoreGraphics \
 //        -o hidpi-mirror hidpi-mirror.m
-// Usage: ./hidpi-mirror [lookslike_width lookslike_height [vendor_id]]
+// Usage: ./hidpi-mirror [lookslike_width lookslike_height [vendor_id [model_id]]]
 //        default 2048 1152 (~125% UI scale on QHD); vendor_id selects the
 //        physical display to mirror onto (default 4268 = Dell).
 //        Runs until killed; on exit the physical display reverts.
@@ -51,6 +51,9 @@
 // --------------------------------------------------------------------------
 
 static uint32_t gVendor = 4268; // 0x10AC = Dell; override via argv[3]
+static uint32_t gModel = 0; // optional argv[4], avoids selecting another display
+static CGDirectDisplayID gMainID = 0;
+static CGPoint gTargetOrigin;
 
 static CGVirtualDisplay *gVirtual = nil;  // keep-alive
 static CGDirectDisplayID gVirtualID = 0;
@@ -64,7 +67,8 @@ static CGDirectDisplayID findDell(void) {
     for (uint32_t i = 0; i < count; i++) {
         if (CGDisplayIsBuiltin(ids[i])) continue;
         if (ids[i] == gVirtualID) continue;
-        if (CGDisplayVendorNumber(ids[i]) == gVendor) return ids[i];
+        if (CGDisplayVendorNumber(ids[i]) == gVendor &&
+            (!gModel || CGDisplayModelNumber(ids[i]) == gModel)) return ids[i];
     }
     return kCGNullDirectDisplay;
 }
@@ -102,10 +106,9 @@ static BOOL createVirtual(void) {
         [[NSClassFromString(@"CGVirtualDisplayDescriptor") alloc] init];
     desc.name = @"HiDPI Mirror";
     desc.queue = dispatch_get_main_queue();
-    // Physical size of the U2520D panel => sane reported DPI
-    desc.sizeInMillimeters = CGSizeMake(553.7, 311.3);
-    desc.maxPixelsWide = 5120;
-    desc.maxPixelsHigh = 2880;
+    desc.sizeInMillimeters = CGDisplayScreenSize(findDell());
+    desc.maxPixelsWide = MAX(5120, gLW * 2);
+    desc.maxPixelsHigh = desc.maxPixelsWide * gLH / gLW;
     // sRGB-ish primaries
     desc.redPrimary   = CGPointMake(0.680, 0.320);
     desc.greenPrimary = CGPointMake(0.265, 0.690);
@@ -139,14 +142,11 @@ static BOOL createVirtual(void) {
     // desired mode first; keep the rest for HiDPI mode-list synthesis.
     NSMutableArray *modes = [NSMutableArray arrayWithObject:
         [[modeCls alloc] initWithWidth:gLW * 2 height:gLH * 2 refreshRate:60]];
-    unsigned int extra[][2] = {
-        {5120, 2880}, {4608, 2592}, {4096, 2304},
-        {3840, 2160}, {3360, 1890}, {3200, 1800},
-    };
+    unsigned int extra[] = {5120, 4608, 4096, 3840, 3360, 3200};
     for (size_t i = 0; i < sizeof(extra) / sizeof(extra[0]); i++)
-        if (extra[i][0] != gLW * 2)
-            [modes addObject:[[modeCls alloc] initWithWidth:extra[i][0]
-                                                     height:extra[i][1]
+        if (extra[i] != gLW * 2)
+            [modes addObject:[[modeCls alloc] initWithWidth:extra[i]
+                                                     height:extra[i] * gLH / gLW
                                                 refreshRate:60]];
     settings.modes = modes;
     if (![gVirtual applySettings:settings]) {
@@ -177,16 +177,24 @@ static void destroyVirtual(void) {
 // reconfiguration callback), leaving the virtual display as an invisible
 // main display. The display coprocessor publishes a DCPAVVideoInterfaceProxy
 // with Location=External exactly while an external video link is up; IOKit
-// state comes from the kernel and can't go stale, and its match/terminate
-// notifications are instant.
+// For DisplayLink, track the USB graphics adapter instead of a DCP link.
+// Match/terminate notifications are delivered by the kernel.
 
 static CFMutableDictionaryRef externalLinkMatching(void) {
-    CFMutableDictionaryRef m = IOServiceMatching("DCPAVVideoInterfaceProxy");
+    BOOL displayLink = gVendor == 3502;
+    CFMutableDictionaryRef m = IOServiceMatching(
+        displayLink ? "IOUSBHostDevice" : "DCPAVVideoInterfaceProxy");
     if (!m) return NULL;
     CFMutableDictionaryRef props = CFDictionaryCreateMutable(
         NULL, 0, &kCFTypeDictionaryKeyCallBacks,
         &kCFTypeDictionaryValueCallBacks);
-    CFDictionarySetValue(props, CFSTR("Location"), CFSTR("External"));
+    if (displayLink) {
+        // DisplayLink's video link is USB, not an Apple DCP display link.
+        CFDictionarySetValue(props, CFSTR("idVendor"), (__bridge CFNumberRef)@6121);
+        CFDictionarySetValue(props, CFSTR("idProduct"), (__bridge CFNumberRef)@24576);
+    } else {
+        CFDictionarySetValue(props, CFSTR("Location"), CFSTR("External"));
+    }
     CFDictionarySetValue(m, CFSTR(kIOPropertyMatchKey), props);
     CFRelease(props);
     return m;
@@ -210,35 +218,6 @@ static BOOL externalLinkUp(void) {
     }
     IOObjectRelease(it);
     return any;
-}
-
-// The virtual display is (re)created on demand, so macOS forgets it was
-// the main display across reconnects; the display whose origin is (0,0)
-// becomes main -- reclaim it for the mirror set. Must run as a separate
-// transaction after the mirror is established.
-static void claimMain(void) {
-    if (!gVirtual) return;
-    CGRect vb = CGDisplayBounds(gVirtualID);
-    int32_t dx = (int32_t)vb.origin.x, dy = (int32_t)vb.origin.y;
-    if (dx == 0 && dy == 0) return; // already main
-    // Translate the WHOLE arrangement so the virtual lands on (0,0):
-    // setting just one display's origin is silently normalized away.
-    CGDirectDisplayID ids[16];
-    uint32_t n = 0;
-    CGGetOnlineDisplayList(16, ids, &n);
-    CGDisplayConfigRef cfg;
-    CGBeginDisplayConfiguration(&cfg);
-    for (uint32_t i = 0; i < n; i++) {
-        if (CGDisplayMirrorsDisplay(ids[i]) != kCGNullDirectDisplay)
-            continue; // mirror followers inherit their master's origin
-        CGRect b = CGDisplayBounds(ids[i]);
-        CGConfigureDisplayOrigin(cfg, ids[i],
-                                 (int32_t)b.origin.x - dx,
-                                 (int32_t)b.origin.y - dy);
-    }
-    CGError err = CGCompleteDisplayConfiguration(cfg, kCGConfigurePermanently);
-    NSLog(@"claimMain: shift arrangement by (%d,%d): %s (err=%d)", -dx, -dy,
-          err == kCGErrorSuccess ? "OK" : "FAILED", err);
 }
 
 // Run `action` as soon as `ready` holds (checked every 250ms), but after
@@ -277,6 +256,8 @@ static void mirrorNow(void) {
     }
     wasOffline = NO;
     if (!gVirtual) {
+        gMainID = CGMainDisplayID();
+        gTargetOrigin = CGDisplayBounds(dell).origin;
         if (!createVirtual()) return; // retry on next poll
         // Let WindowServer settle (publish modes) before mirroring onto
         // the fresh display -- proceed as soon as the wanted HiDPI mode is
@@ -297,14 +278,12 @@ static void mirrorNow(void) {
     CGDisplayModeRef curMode = CGDisplayCopyDisplayMode(gVirtualID);
     if (!curMode && mirrored) curMode = CGDisplayCopyDisplayMode(dell);
     BOOL rightMode =
-        curMode && CGDisplayModeGetPixelWidth(curMode) == 2 * gLW;
+        curMode && CGDisplayModeGetWidth(curMode) == gLW &&
+        CGDisplayModeGetHeight(curMode) == gLH &&
+        CGDisplayModeGetPixelWidth(curMode) == 2 * gLW &&
+        CGDisplayModeGetPixelHeight(curMode) == 2 * gLH;
     if (curMode) CFRelease(curMode);
     if (mirrored && rightMode) {
-        // WindowServer may restore the mirror on its own from a saved
-        // arrangement (e.g. on reconnect), skipping our transaction and
-        // its claimMain follow-up -- so ensure the main role here too.
-        // No-op (no reconfiguration) when the virtual is already main.
-        claimMain();
         return;
     }
     CGDisplayModeRef want = rightMode ? NULL : copyWantedMode();
@@ -327,6 +306,12 @@ static void mirrorNow(void) {
             NSLog(@"  CGConfigureDisplayWithDisplayMode: err=%d", e1);
         }
         if (!mirrored) CGConfigureDisplayMirrorOfDisplay(cfg, dell, gVirtualID);
+        if (!mirrored) {
+            CGConfigureDisplayOrigin(cfg, gVirtualID,
+                                     gTargetOrigin.x, gTargetOrigin.y);
+            if (gMainID != dell && CGDisplayIsOnline(gMainID))
+                CGConfigureDisplayOrigin(cfg, gMainID, 0, 0);
+        }
         err = CGCompleteDisplayConfiguration(cfg, options[i]);
         NSLog(@"mode+mirror transaction (%s): %s (err=%d)",
               i == 0 ? "session" : "permanent",
@@ -341,15 +326,11 @@ static void mirrorNow(void) {
         return d != kCGNullDirectDisplay &&
                CGDisplayMirrorsDisplay(d) == gVirtualID;
     }, ^{
-        // Only follow up on the SAME virtual display instance we just
-        // configured, and only if the mirror is actually established --
-        // otherwise a stale block could promote an unmirrored virtual
-        // display to main during a disconnect/reconnect shuffle.
+        // Report only the same virtual instance after its mirror is established.
         if (!gVirtual || gen != gGeneration) return;
         CGDirectDisplayID d = findDell();
         if (d == kCGNullDirectDisplay ||
             CGDisplayMirrorsDisplay(d) != gVirtualID) return;
-        claimMain();
         CGDisplayModeRef cur = CGDisplayCopyDisplayMode(gVirtualID);
         if (!cur) return;
         CFAutorelease(cur);
@@ -400,6 +381,7 @@ static void mirrorWhenOnline(int triesLeft) {
 // display anymore, so a restart (launchd KeepAlive) is harmless.
 // Any online display that is neither built-in nor a virtual one of ours.
 static BOOL cgSeesExternal(void) {
+    if (gVendor == 3502) return findDell() != kCGNullDirectDisplay;
     CGDirectDisplayID ids[16];
     uint32_t n = 0;
     if (CGGetOnlineDisplayList(16, ids, &n) != kCGErrorSuccess) return YES;
@@ -464,6 +446,12 @@ int main(int argc, char *argv[]) {
         }
         if (argc >= 4)
             gVendor = (uint32_t)strtoul(argv[3], NULL, 0);
+        if (argc >= 5)
+            gModel = (uint32_t)strtoul(argv[4], NULL, 0);
+        if (!gLW || !gLH || gLW > 3840 || gLH > 3840 || !gVendor) {
+            NSLog(@"invalid resolution or display vendor");
+            return 1;
+        }
         NSLog(@"UI will look like %ux%u (framebuffer %ux%u); virtual display "
               @"created on demand when physical display is online",
               gLW, gLH, gLW * 2, gLH * 2);
